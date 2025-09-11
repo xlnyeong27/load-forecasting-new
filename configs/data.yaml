@@ -1,0 +1,17 @@
+# Data schema for load-forecasting
+timezone: Asia/Kuala_Lumpur
+frequency: '60min'   # examples: '15min', '30min', '60min'
+required_columns:
+  - timestamp
+  - kW
+optional_columns:
+  - kWh
+  - temp
+  - humidity
+  - is_holiday
+split_policy:
+  method: 'rolling'    # 'rolling' or 'calendar'
+  validation_horizon: 168   # hours for validation/holdout
+handling:
+  allow_gaps: true
+  gap_strategy: 'ffill'     # 'ffill' | 'interpolate' | 'drop'
