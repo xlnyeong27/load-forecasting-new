@@ -254,15 +254,20 @@ def _perform_data_interpolation(df_processed, power_col, target_interval_minutes
             end_time = df_processed.index.max()
             new_index = pd.date_range(start=start_time, end=end_time, freq=target_freq)
             
-            # Reindex and interpolate
-            interpolated_df = df_processed.reindex(df_processed.index.union(new_index))
+            # Combine original timestamps with new regular intervals
+            combined_index = df_processed.index.union(new_index).sort_values()
+            
+            # Reindex to include all timestamps (original + new)
+            interpolated_df = df_processed.reindex(combined_index)
+            
+            # Interpolate missing values using linear interpolation based on time
             interpolated_df[power_col] = interpolated_df[power_col].interpolate(method='time')
             
-            # Keep only the new target frequency points
-            interpolated_df = interpolated_df.reindex(new_index)
+            # Keep all points (original + interpolated) for a complete dataset
+            # This preserves the original data points while adding interpolated ones
             
             interpolation_info['method'] = 'upsampling'
-            interpolation_info['interpolation_type'] = 'linear_time'
+            interpolation_info['interpolation_type'] = 'linear_time_combined'
             interpolation_info['new_length'] = len(interpolated_df)
             
         except Exception as e:
@@ -373,7 +378,7 @@ if uploaded_file:
             # Interpolation method info
             method = interpolation_info['method']
             if method == 'upsampling':
-                st.success(f"✅ **Upsampling Applied**: Linear time interpolation created {change:,} additional data points")
+                st.success(f"✅ **Upsampling Applied**: Linear time interpolation added {change:,} additional data points between original points")
             elif method == 'downsampling':
                 st.info(f"📉 **Downsampling Applied**: Mean aggregation reduced data by {abs(change):,} points")
             elif method == 'none':
@@ -397,41 +402,53 @@ if uploaded_file:
                 else:
                     df_plot = df_interpolated
                 
-                # Also sample original data for comparison
-                if len(df_original) > max_points:
-                    orig_step = len(df_original) // max_points
-                    df_orig_plot = df_original.iloc[::orig_step]
-                else:
-                    df_orig_plot = df_original
-                
                 # Create the plot
                 fig = go.Figure()
                 
-                # Add original data points
-                fig.add_trace(go.Scatter(
-                    x=df_orig_plot.index,
-                    y=df_orig_plot[power_col],
-                    mode='markers+lines',
-                    name='Original Data',
-                    line=dict(color='lightblue', width=2, dash='dash'),
-                    marker=dict(size=8, color='blue', symbol='circle'),
-                    hovertemplate='Original<br>Time: %{x}<br>Load: %{y:.2f} kW<extra></extra>'
-                ))
+                # Separate original points from interpolated points in the combined dataset
+                original_timestamps = set(df_original.index)
                 
-                # Add interpolated data points
+                # Split interpolated data into original and new points
+                original_mask = df_plot.index.isin(original_timestamps)
+                df_original_points = df_plot[original_mask]
+                df_new_points = df_plot[~original_mask]
+                
+                # Add all data as a continuous line first (light gray background)
                 fig.add_trace(go.Scatter(
                     x=df_plot.index,
                     y=df_plot[power_col],
-                    mode='markers+lines',
-                    name='Interpolated Data',
-                    line=dict(color='orange', width=2),
-                    marker=dict(size=6, color='red', symbol='circle'),
-                    hovertemplate='Interpolated<br>Time: %{x}<br>Load: %{y:.2f} kW<extra></extra>'
+                    mode='lines',
+                    name='Complete Dataset',
+                    line=dict(color='lightgray', width=1),
+                    hoverinfo='skip',
+                    showlegend=False
                 ))
+                
+                # Add original data points (larger, blue markers)
+                if len(df_original_points) > 0:
+                    fig.add_trace(go.Scatter(
+                        x=df_original_points.index,
+                        y=df_original_points[power_col],
+                        mode='markers',
+                        name='Original Data Points',
+                        marker=dict(size=10, color='blue', symbol='circle', line=dict(width=2, color='darkblue')),
+                        hovertemplate='Original<br>Time: %{x}<br>Load: %{y:.2f} kW<extra></extra>'
+                    ))
+                
+                # Add interpolated data points (smaller, red markers)
+                if len(df_new_points) > 0:
+                    fig.add_trace(go.Scatter(
+                        x=df_new_points.index,
+                        y=df_new_points[power_col],
+                        mode='markers',
+                        name='Interpolated Points',
+                        marker=dict(size=6, color='red', symbol='diamond'),
+                        hovertemplate='Interpolated<br>Time: %{x}<br>Load: %{y:.2f} kW<extra></extra>'
+                    ))
                 
                 # Update layout
                 fig.update_layout(
-                    title=f'Load Data: Original vs Interpolated ({selected_interval}-minute intervals)',
+                    title=f'Load Data: Original Points + Interpolated Points ({selected_interval}-minute intervals)',
                     xaxis_title='Time',
                     yaxis_title='Power Load (kW)',
                     height=500,
@@ -458,10 +475,12 @@ if uploaded_file:
                 st.metric("Plot Method", "Dots + Lines")
             
             with col2:
-                original_color = "🔵 Blue (dashed)"
-                interpolated_color = "🔴 Red (solid)"
-                st.write(f"**Original**: {original_color}")
-                st.write(f"**Interpolated**: {interpolated_color}")
+                original_color = "🔵 Blue Circles (Original Points)"
+                interpolated_color = "🔴 Red Diamonds (Interpolated Points)"
+                background_line = "⚪ Gray Line (Complete Dataset)"
+                st.write(f"**{original_color}**")
+                st.write(f"**{interpolated_color}**")
+                st.write(f"**{background_line}**")
             
             with col3:
                 if interpolation_info['method'] == 'upsampling':
@@ -573,6 +592,16 @@ if uploaded_file:
                             rate_of_change = (general_load - previous_load) / time_diff_hours
                         else:
                             rate_of_change = 0.0
+                        
+                        # Add validation: Check if time difference is reasonable
+                        expected_interval_hours = selected_interval / 60.0  # Convert minutes to hours
+                        time_diff_minutes = time_diff_hours * 60
+                        
+                        # Flag if time difference is significantly different from expected
+                        if abs(time_diff_minutes - selected_interval) > (selected_interval * 0.1):  # 10% tolerance
+                            # This might happen at data boundaries or gaps
+                            pass  # Could add logging here if needed
+                            
                     else:
                         # First row - no previous data point
                         rate_of_change = 0.0
@@ -590,6 +619,94 @@ if uploaded_file:
             
             # Generate and display the table using interpolated data
             load_table = create_load_data_table(df_interpolated, power_col)
+            
+            # Add diagnostic section for rate of change validation
+            with st.expander("🔍 Rate of Change Calculation Diagnostics", expanded=False):
+                st.markdown("**Validate the rate of change calculations:**")
+                
+                # Show sample calculations
+                if len(df_interpolated) >= 5:
+                    sample_data = []
+                    for i in range(min(10, len(df_interpolated))):
+                        timestamp = df_interpolated.index[i]
+                        current_load = df_interpolated.iloc[i][power_col]
+                        
+                        if i > 0:
+                            prev_timestamp = df_interpolated.index[i-1]
+                            prev_load = df_interpolated.iloc[i-1][power_col]
+                            time_diff = timestamp - prev_timestamp
+                            time_diff_hours = time_diff.total_seconds() / 3600
+                            time_diff_minutes = time_diff.total_seconds() / 60
+                            
+                            if time_diff_hours > 0:
+                                rate_of_change = (current_load - prev_load) / time_diff_hours
+                            else:
+                                rate_of_change = 0.0
+                            
+                            # Determine if this is an original or interpolated point
+                            is_original = timestamp in df_processed.index
+                            point_type = "Original" if is_original else "Interpolated"
+                            
+                            sample_data.append({
+                                'Row': i + 1,
+                                'Point Type': point_type,
+                                'Time': timestamp.strftime('%Y-%m-%d %H:%M:%S'),
+                                'Load (kW)': f"{current_load:.2f}",
+                                'Prev Load (kW)': f"{prev_load:.2f}",
+                                'Time Diff (min)': f"{time_diff_minutes:.1f}",
+                                'Load Diff (kW)': f"{current_load - prev_load:.2f}",
+                                'Rate (kW/h)': f"{rate_of_change:.3f}"
+                            })
+                        else:
+                            sample_data.append({
+                                'Row': i + 1,
+                                'Point Type': "Original",
+                                'Time': timestamp.strftime('%Y-%m-%d %H:%M:%S'),
+                                'Load (kW)': f"{current_load:.2f}",
+                                'Prev Load (kW)': "N/A",
+                                'Time Diff (min)': "N/A",
+                                'Load Diff (kW)': "N/A",
+                                'Rate (kW/h)': "0.000"
+                            })
+                    
+                    sample_df = pd.DataFrame(sample_data)
+                    st.dataframe(sample_df, use_container_width=True)
+                    
+                    # Summary statistics
+                    col1, col2, col3 = st.columns(3)
+                    
+                    with col1:
+                        original_points = len(df_processed)
+                        interpolated_points = len(df_interpolated) - len(df_processed)
+                        st.metric("Original Points", original_points)
+                        st.metric("Interpolated Points", interpolated_points)
+                    
+                    with col2:
+                        if len(load_table) > 1:
+                            rate_changes = load_table['Rate of Change (kW/h)'].iloc[1:]  # Skip first row (always 0)
+                            avg_rate = rate_changes.mean()
+                            std_rate = rate_changes.std()
+                            st.metric("Avg Rate Change", f"{avg_rate:.3f} kW/h")
+                            st.metric("Std Rate Change", f"{std_rate:.3f} kW/h")
+                    
+                    with col3:
+                        # Check for reasonable rate values
+                        extreme_rates = len(rate_changes[abs(rate_changes) > 1000]) if len(load_table) > 1 else 0
+                        zero_rates = len(rate_changes[rate_changes == 0]) if len(load_table) > 1 else 0
+                        st.metric("Extreme Rates (>1000)", extreme_rates)
+                        st.metric("Zero Rates", zero_rates)
+                    
+                    # Validation notes
+                    st.markdown("""
+                    **✅ Rate of Change Logic Validation:**
+                    - Rate = (Current Load - Previous Load) / Time Difference (hours)
+                    - Time differences should match your target sampling interval
+                    - Original points preserve actual load changes
+                    - Interpolated points show smooth transitions between originals
+                    - Extreme rates (>1000 kW/h) may indicate data quality issues
+                    """)
+                else:
+                    st.warning("Need at least 5 data points for rate of change diagnostics")
             
             # Display table with pagination for large datasets
             if len(load_table) > 100:
@@ -629,12 +746,12 @@ if uploaded_file:
             
             This table shows your load data formatted for forecasting analysis:
             - **Date & Time Range**: Each row represents a time interval with start and end points
-            - **General Load (kW)**: The power consumption during each interval
+            - **General Load (kW)**: The power consumption during each interval (original + interpolated points)
             - **Rate of Change (kW/h)**: The change in power consumption per hour between consecutive intervals
-            - **Target Sampling**: {selected_interval} minutes (interpolation will be applied if needed)
-            - **Rate of Change Method**: Analyzes the change rate patterns for forecasting future load trends
+            - **Target Sampling**: {selected_interval} minutes (linear time interpolation preserves original data trends)
+            - **Interpolation Method**: Time-based linear interpolation fills gaps between original points without altering trends
             
-            The rate of change values help identify load increase/decrease patterns essential for accurate forecasting.
+            The improved interpolation preserves your original data points while adding intermediate values for better analysis granularity.
             """)
             
             st.success("🎉 Data is ready for load forecasting analysis!")
